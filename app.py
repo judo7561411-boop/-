@@ -31,7 +31,8 @@ DEFAULT_SUPPLIES = [
 # 外部雲端「116年年度工作計畫行事」預設網址與分頁
 DEFAULT_ANNUAL_PLAN_URL = "https://docs.google.com/spreadsheets/d/1LBhhFWl7XvQ5aozkOjaKmjnRW-fHm8hZbLvEK9lPj_U/edit?gid=1158028322#gid=1158028322"
 ANNUAL_PLAN_SHEET_NAME = "116年月曆行事曆"
-ANNUAL_PLAN_COLS = ["活動日期", "組別", "業務類別", "工作項目", "主責人員", "協助人員", "月曆顯示摘要", "活動時間"]
+NEW_EVENT_LOG_SHEET_NAME = "新增行事登錄"
+ANNUAL_PLAN_COLS = ["活動日期", "組別", "業務類別", "工作項目", "主責人員", "協助人員", "月曆顯示摘要", "活動時間", "來源分頁", "來源列號"]
 
 LOCAL_DB = "backup_storage.db"
 SCOPES = [
@@ -245,8 +246,8 @@ def load_data(sheet_name: str, default_cols: list) -> pd.DataFrame:
 @st.cache_data(ttl=60, show_spinner=False)
 def load_external_annual_plan() -> tuple[pd.DataFrame, str]:
     """
-    連動讀取外部「116年年度工作計畫行事」試算表的『116年月曆行事曆』分頁 Q8:X 區域後台資料庫。
-    回傳: (DataFrame, 狀態訊息)
+    連動讀取外部「116年年度工作計畫行事」試算表的『116年月曆行事曆』分頁 Q8:X 區域後台資料庫，
+    並比對『新增行事登錄』分頁 (C10:O50) 標記可拖曳改期的來源列號。
     """
     plan_url = str(st.secrets.get("annual_plan_url", DEFAULT_ANNUAL_PLAN_URL)).strip().strip('"').strip("'")
     client = get_gspread_authorized_client()
@@ -258,6 +259,23 @@ def load_external_annual_plan() -> tuple[pd.DataFrame, str]:
             except Exception:
                 ws = ext_sh.get_worksheet_by_id(1158028322)
 
+            new_log_lookup = {}
+            try:
+                ws_new = ext_sh.worksheet(NEW_EVENT_LOG_SHEET_NAME)
+                new_rows = ws_new.get("C10:O50")
+                for offset, nr in enumerate(new_rows):
+                    row_num = 10 + offset
+                    n_title = str(nr[2]).strip() if len(nr) > 2 else ""
+                    n_pic = str(nr[4]).strip() if len(nr) > 4 else ""
+                    n_date_raw = str(nr[8]).strip() if len(nr) > 8 else ""
+                    n_date = parse_and_normalize_date(n_date_raw)
+                    if n_date and n_title:
+                        new_log_lookup[(n_date, n_title, n_pic)] = str(row_num)
+                        if (n_date, n_title) not in new_log_lookup:
+                            new_log_lookup[(n_date, n_title)] = str(row_num)
+            except Exception:
+                pass
+
             raw_rows = ws.get("Q8:X500")
             if raw_rows and len(raw_rows) >= 2:
                 headers = [str(h).strip() for h in raw_rows[0]]
@@ -267,8 +285,16 @@ def load_external_annual_plan() -> tuple[pd.DataFrame, str]:
                     row_dict = dict(zip(headers, padded))
                     norm_date = parse_and_normalize_date(row_dict.get("活動日期", ""))
                     title = str(row_dict.get("工作項目", "")).strip()
+                    pic = str(row_dict.get("主責人員", "")).strip()
                     if norm_date and title:
                         row_dict["活動日期"] = norm_date
+                        matched_row = new_log_lookup.get((norm_date, title, pic)) or new_log_lookup.get((norm_date, title), "")
+                        if matched_row:
+                            row_dict["來源分頁"] = NEW_EVENT_LOG_SHEET_NAME
+                            row_dict["來源列號"] = matched_row
+                        else:
+                            row_dict["來源分頁"] = "年度工作計畫日程表"
+                            row_dict["來源列號"] = ""
                         data_rows.append(row_dict)
 
                 df_plan = pd.DataFrame(data_rows)
@@ -314,7 +340,53 @@ def get_current_employees():
 CURRENT_EMPLOYEES = get_current_employees()
 EVENT_RESPONSIBLES = ["全體"] + CURRENT_EMPLOYEES
 
-# Google 日曆同步核心函式 (新增 / 修改)
+# ==================== Google 日曆雙向同步引擎 ====================
+def parse_gcal_event_datetime(gcal_obj: dict) -> tuple[str, str, bool]:
+    """
+    將 Google Calendar API 回傳的 start 或 end 物件轉換為 (YYYY-MM-DD, HH:MM, is_all_day)。
+    自動轉換至台灣時區 (UTC+8)。
+    """
+    if not gcal_obj:
+        return "", "09:00", False
+    if "dateTime" in gcal_obj and gcal_obj["dateTime"]:
+        dt_raw = str(gcal_obj["dateTime"]).strip()
+        try:
+            dt_parsed = datetime.fromisoformat(dt_raw.replace("Z", "+00:00"))
+            dt_tw = dt_parsed.astimezone(TAIWAN_TZ)
+            return dt_tw.strftime("%Y-%m-%d"), dt_tw.strftime("%H:%M"), False
+        except Exception:
+            d_part = parse_and_normalize_date(dt_raw)
+            t_part = dt_raw.split("T")[1][:5] if "T" in dt_raw else "09:00"
+            return d_part, parse_and_normalize_time(t_part, "09:00"), False
+    elif "date" in gcal_obj and gcal_obj["date"]:
+        d_part = parse_and_normalize_date(gcal_obj["date"])
+        return d_part, "00:00", True
+    return "", "09:00", False
+
+def extract_pic_and_title_from_gcal_summary(summary: str) -> tuple[str, str]:
+    """
+    從 Google 日曆標題解析負責人與純標題：
+      - 若符合 '💼 [伊臻] 會議' 或 '[伊臻] 會議' -> ('伊臻', '會議')
+      - 若標題內包含某位在職同仁姓名 -> 自動配對該同仁
+      - 否則 -> ('全體', 清理後的標題)
+    """
+    clean_s = re.sub(r"^(?:💼|📗|🏖️|🔄)\s*", "", str(summary or "").strip()).strip()
+    m = re.match(r"^[\[【]([^\]】]+)[\]】]\s*(.+)$", clean_s)
+    if m:
+        tag = m.group(1).strip()
+        rest_title = m.group(2).strip()
+        if tag in EVENT_RESPONSIBLES:
+            return tag, rest_title
+        for emp in CURRENT_EMPLOYEES:
+            if emp in tag:
+                return emp, rest_title
+        return "全體", clean_s
+
+    for emp in CURRENT_EMPLOYEES:
+        if emp in clean_s:
+            return emp, clean_s
+    return "全體", clean_s
+
 def sync_event_to_google_calendar(summary, description, s_date, e_date, s_time, e_time, existing_cal_id=""):
     if not HAS_CALENDAR_LIB:
         return False, "", "缺少日曆套件"
@@ -368,7 +440,6 @@ def sync_event_to_google_calendar(summary, description, s_date, e_date, s_time, 
     except Exception as e:
         return False, "", f"日曆同步失敗：{e}"
 
-# Google 日曆連動刪除函式
 def delete_google_calendar_event(cal_event_id):
     if not HAS_CALENDAR_LIB or not str(cal_event_id).strip():
         return False, "無日曆事件 ID 或缺少套件"
@@ -390,6 +461,229 @@ def delete_google_calendar_event(cal_event_id):
             return True, "日曆活動原已不存在，已同步清除。"
         return False, f"日曆刪除失敗：{e}"
 
+def pull_from_google_calendar() -> tuple[bool, str]:
+    """
+    反向雙向同步核心：從 Google 日曆拉取事件（含已刪除 showDeleted=True），
+    將手機端的新增、日期時間/標題修改、以及刪除動作同步寫回系統資料庫。
+    """
+    if not HAS_CALENDAR_LIB:
+        return False, "缺少 Google 日曆 API 套件。"
+
+    calendar_id = st.secrets.get("calendar_id", "").strip().strip('"').strip("'")
+    if not calendar_id:
+        return False, "尚未在 Secrets 設定 calendar_id。"
+
+    creds = get_credentials()
+    if not creds:
+        return False, "無法取得服務帳號憑證。"
+
+    try:
+        service = build("calendar", "v3", credentials=creds)
+        today_tw = get_tw_today()
+        # 查詢範圍：過去 60 天至未來 400 天
+        time_min = (datetime.combine(today_tw - timedelta(days=60), time(0, 0), tzinfo=TAIWAN_TZ)).isoformat()
+        time_max = (datetime.combine(today_tw + timedelta(days=400), time(23, 59), tzinfo=TAIWAN_TZ)).isoformat()
+
+        gcal_items = []
+        page_token = None
+        while True:
+            resp = service.events().list(
+                calendarId=calendar_id,
+                timeMin=time_min,
+                timeMax=time_max,
+                singleEvents=True,
+                showDeleted=True,
+                maxResults=250,
+                pageToken=page_token
+            ).execute()
+            gcal_items.extend(resp.get("items", []))
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+
+        df_w = load_data("work_events", WORK_EVENT_COLS)
+        df_sch = load_data("schedules", SCHEDULE_COLS)
+        df_swaps = load_data("shift_swaps", SWAP_COLS)
+
+        # 建立現有 google_event_id 索引
+        w_id_map = {str(r["google_event_id"]).strip(): idx for idx, r in df_w.iterrows() if str(r.get("google_event_id", "")).strip()}
+        sch_id_map = {str(r["google_event_id"]).strip(): idx for idx, r in df_sch.iterrows() if str(r.get("google_event_id", "")).strip()}
+        swap_id_map = {str(r["google_event_id"]).strip(): idx for idx, r in df_swaps.iterrows() if str(r.get("google_event_id", "")).strip()}
+
+        # 建立外部年度計畫的 (日期, 工作項目) 集合，避免把推過去的年度計畫當成新系統行事重複抓回
+        df_ann, _ = load_external_annual_plan()
+        annual_signatures = set()
+        if not df_ann.empty:
+            for _, ar in df_ann.iterrows():
+                annual_signatures.add((str(ar.get("活動日期", "")).strip(), str(ar.get("工作項目", "")).strip()))
+
+        added_cnt = 0
+        updated_cnt = 0
+        deleted_cnt = 0
+        w_dirty = False
+        sch_dirty = False
+        swap_dirty = False
+
+        w_del_indices = []
+        sch_del_indices = []
+        swap_del_indices = []
+
+        for ev in gcal_items:
+            ev_id = str(ev.get("id", "")).strip()
+            if not ev_id:
+                continue
+            status = str(ev.get("status", "confirmed")).strip()
+            summary = str(ev.get("summary", "")).strip()
+            description = str(ev.get("description", "")).strip()
+
+            # 情況 A：手機端已刪除此行程 (status == cancelled)
+            if status == "cancelled":
+                if ev_id in w_id_map:
+                    w_del_indices.append(w_id_map[ev_id])
+                    w_dirty = True
+                    deleted_cnt += 1
+                elif ev_id in sch_id_map:
+                    sch_del_indices.append(sch_id_map[ev_id])
+                    sch_dirty = True
+                    deleted_cnt += 1
+                elif ev_id in swap_id_map:
+                    swap_del_indices.append(swap_id_map[ev_id])
+                    swap_dirty = True
+                    deleted_cnt += 1
+                continue
+
+            s_date, s_time, is_all_day = parse_gcal_event_datetime(ev.get("start", {}))
+            e_date, e_time, _ = parse_gcal_event_datetime(ev.get("end", {}))
+            if not s_date:
+                continue
+            if not e_date:
+                e_date = s_date
+
+            # Google 日曆全天事件的 end date 為「隔天 (exclusive)」，需減 1 天轉回實際結束日
+            if is_all_day:
+                try:
+                    e_dt_obj = datetime.strptime(e_date, "%Y-%m-%d").date() - timedelta(days=1)
+                    if e_dt_obj < datetime.strptime(s_date, "%Y-%m-%d").date():
+                        e_dt_obj = datetime.strptime(s_date, "%Y-%m-%d").date()
+                    e_date = e_dt_obj.strftime("%Y-%m-%d")
+                except Exception:
+                    e_date = s_date
+                s_time = "08:00"
+                e_time = "17:00"
+
+            # 情況 B1：既有的「系統工作行事」在手機被修改
+            if ev_id in w_id_map:
+                idx = w_id_map[ev_id]
+                pic, new_title = extract_pic_and_title_from_gcal_summary(summary)
+                if not new_title:
+                    new_title = str(df_w.at[idx, "title"])
+
+                old_vals = (
+                    str(df_w.at[idx, "start_date"]).strip(),
+                    str(df_w.at[idx, "end_date"]).strip(),
+                    str(df_w.at[idx, "start_time"]).strip(),
+                    str(df_w.at[idx, "end_time"]).strip(),
+                    str(df_w.at[idx, "title"]).strip(),
+                )
+                new_vals = (s_date, e_date, s_time, e_time, new_title)
+                if old_vals != new_vals:
+                    df_w.at[idx, "start_date"] = s_date
+                    df_w.at[idx, "end_date"] = e_date
+                    df_w.at[idx, "start_time"] = s_time
+                    df_w.at[idx, "end_time"] = e_time
+                    df_w.at[idx, "title"] = new_title
+                    df_w.at[idx, "person_in_charge"] = pic
+                    w_dirty = True
+                    updated_cnt += 1
+                continue
+
+            # 情況 B2：既有的「同仁排休」在手機被修改
+            if ev_id in sch_id_map:
+                idx = sch_id_map[ev_id]
+                new_sdt = f"{s_date} {s_time}"
+                new_edt = f"{e_date} {e_time}"
+                old_vals = (
+                    str(df_sch.at[idx, "start_date"]).strip(),
+                    str(df_sch.at[idx, "end_date"]).strip(),
+                    str(df_sch.at[idx, "start_datetime"]).strip(),
+                    str(df_sch.at[idx, "end_datetime"]).strip(),
+                )
+                new_vals = (s_date, e_date, new_sdt, new_edt)
+                if old_vals != new_vals:
+                    df_sch.at[idx, "start_date"] = s_date
+                    df_sch.at[idx, "end_date"] = e_date
+                    df_sch.at[idx, "start_datetime"] = new_sdt
+                    df_sch.at[idx, "end_datetime"] = new_edt
+                    sch_dirty = True
+                    updated_cnt += 1
+                continue
+
+            # 情況 B3：既有的「臨時調班」在手機被修改
+            if ev_id in swap_id_map:
+                idx = swap_id_map[ev_id]
+                old_sd = str(df_swaps.at[idx, "swap_date"]).strip()
+                if old_sd != s_date:
+                    df_swaps.at[idx, "swap_date"] = s_date
+                    swap_dirty = True
+                    updated_cnt += 1
+                continue
+
+            # 情況 C：手機 Google 日曆上「直接新增」的行程 -> 匯入系統工作行事
+            if not summary:
+                continue
+
+            # 若屬於系統推過去的「📗 年度計畫」且未改變成新名稱，跳過不重複匯入
+            if summary.startswith("📗"):
+                m_ann = re.match(r"^📗\s*【[^】]+】\s*(.+?)\s*\([^)]+\)$", summary)
+                ann_t = m_ann.group(1).strip() if m_ann else summary
+                if (s_date, ann_t) in annual_signatures:
+                    continue
+
+            pic, clean_title = extract_pic_and_title_from_gcal_summary(summary)
+            # 清理系統自動產生的 description 前綴
+            clean_desc = description
+            if clean_desc.startswith("負責人：") and "\n內容說明：" in clean_desc:
+                clean_desc = clean_desc.split("\n內容說明：", 1)[1].strip()
+
+            valid_ids = pd.to_numeric(df_w["id"], errors="coerce").dropna()
+            new_id = int(valid_ids.max() + 1) if not valid_ids.empty else 1
+            new_row = pd.DataFrame([{
+                "id": str(new_id),
+                "start_date": s_date,
+                "end_date": e_date,
+                "start_time": s_time,
+                "end_time": e_time,
+                "title": clean_title,
+                "person_in_charge": pic,
+                "description": clean_desc if clean_desc else "(由手機 Google 日曆同步匯入)",
+                "google_event_id": ev_id
+            }])
+            df_w = pd.concat([df_w, new_row], ignore_index=True)
+            w_id_map[ev_id] = df_w.index[-1]
+            w_dirty = True
+            added_cnt += 1
+
+        if w_del_indices:
+            df_w = df_w.drop(index=w_del_indices).reset_index(drop=True)
+        if sch_del_indices:
+            df_sch = df_sch.drop(index=sch_del_indices).reset_index(drop=True)
+        if swap_del_indices:
+            df_swaps = df_swaps.drop(index=swap_del_indices).reset_index(drop=True)
+
+        if w_dirty:
+            save_data("work_events", df_w)
+        if sch_dirty:
+            save_data("schedules", df_sch)
+        if swap_dirty:
+            save_data("shift_swaps", df_swaps)
+
+        if added_cnt == 0 and updated_cnt == 0 and deleted_cnt == 0:
+            return True, "📲 Google 日曆雙向比對完成，目前資料已完全一致（無新異動）。"
+        return True, f"📲 Google 日曆雙向同步完成！新增匯入 {added_cnt} 筆、更新修改 {updated_cnt} 筆、同步移除 {deleted_cnt} 筆。"
+
+    except Exception as e:
+        return False, f"⚠️ Google 日曆反向讀取失敗：{e}"
+
 def batch_sync_all_to_google_calendar():
     calendar_id = st.secrets.get("calendar_id", "").strip().strip('"').strip("'")
     if not calendar_id:
@@ -407,7 +701,7 @@ def batch_sync_all_to_google_calendar():
         e_d = str(r.get("end_date", "")).strip() if str(r.get("end_date", "")).strip() else s_d
         s_t = parse_and_normalize_time(r.get("start_time", "09:00"))
         e_t = parse_and_normalize_time(r.get("end_time", "10:00"))
-        desc = f"負責人：{r.get('person_in_charge', '全體')}\n說明：{r.get('description', '')}"
+        desc = f"負責人：{r.get('person_in_charge', '全體')}\n內容說明：{r.get('description', '')}"
         ok, new_id, _ = sync_event_to_google_calendar(f"💼 [{r.get('person_in_charge', '全體')}] {title}", desc, s_d, e_d, s_t, e_t, r.get("google_event_id", ""))
         if ok:
             df_w.at[idx, "google_event_id"] = new_id
@@ -454,13 +748,6 @@ def batch_sync_all_to_google_calendar():
 
 # 處理月曆拖曳改期事件
 def handle_calendar_event_drop(dropped_event: dict) -> tuple[bool, str]:
-    """
-    處理 FullCalendar eventDrop 回傳事件，更新對應資料表並同步 Google 日曆。
-    支援：
-      - work_<id>: 系統工作行事
-      - leave_<id>: 同仁排休（含每日最多 1 人衝突檢查）
-      - swap_<id>: 臨時調班
-    """
     ev_id = str(dropped_event.get("id", "")).strip()
     new_start_raw = str(dropped_event.get("start", "")).strip()
     new_start_date_str = parse_and_normalize_date(new_start_raw)
@@ -489,7 +776,6 @@ def handle_calendar_event_drop(dropped_event: dict) -> tuple[bool, str]:
         new_e_dt = new_s_dt + timedelta(days=span_days)
         new_ed_str = new_e_dt.strftime("%Y-%m-%d")
 
-        # 若在週檢視拖曳有改變具體時分，優先採用新時分；否則保留原時分
         s_t_norm = parse_and_normalize_time(row.get("start_time"), "09:00")
         e_t_norm = parse_and_normalize_time(row.get("end_time"), "10:00")
         if "T" in new_start_raw:
@@ -497,9 +783,7 @@ def handle_calendar_event_drop(dropped_event: dict) -> tuple[bool, str]:
             parsed_t = parse_and_normalize_time(t_part, "")
             if parsed_t:
                 try:
-                    old_dur = (
-                        datetime.strptime(e_t_norm, "%H:%M") - datetime.strptime(s_t_norm, "%H:%M")
-                    )
+                    old_dur = datetime.strptime(e_t_norm, "%H:%M") - datetime.strptime(s_t_norm, "%H:%M")
                     if old_dur.total_seconds() <= 0:
                         old_dur = timedelta(hours=1)
                     new_s_t_obj = datetime.strptime(parsed_t, "%H:%M")
@@ -552,7 +836,6 @@ def handle_calendar_event_drop(dropped_event: dict) -> tuple[bool, str]:
         new_e_dt = new_s_dt + timedelta(days=span_days)
         new_ed_str = new_e_dt.strftime("%Y-%m-%d")
 
-        # 檢查每日限 1 人排休衝突
         c_rows = df_sch[
             (df_sch["id"].astype(str) != record_id) &
             (df_sch["employee_name"].astype(str) != emp) &
@@ -562,7 +845,6 @@ def handle_calendar_event_drop(dropped_event: dict) -> tuple[bool, str]:
             conflict_info = "、".join(c_rows["employee_name"].tolist())
             return False, f"⚠️ 無法移動！目標日期（{new_start_date_str}）已有同仁排休：{conflict_info}。依規定每日僅限 1 人排休。"
 
-        # 保留原本的起訖時分
         old_sdt = str(row.get("start_datetime", "")).strip()
         old_edt = str(row.get("end_datetime", "")).strip()
         s_t = parse_and_normalize_time(old_sdt.split(" ")[1] if " " in old_sdt else "08:00", "08:00")
@@ -601,7 +883,6 @@ def handle_calendar_event_drop(dropped_event: dict) -> tuple[bool, str]:
         reason = str(row.get("reason", "")).strip()
         existing_cal_id = str(row.get("google_event_id", "")).strip()
 
-        # 檢查該同仁在目標日期是否已有另一筆調班
         dup_rows = df_swaps[
             (df_swaps["id"].astype(str) != record_id) &
             (df_swaps["employee_name"].astype(str) == emp) &
@@ -624,7 +905,37 @@ def handle_calendar_event_drop(dropped_event: dict) -> tuple[bool, str]:
         cal_note = "並已同步更新 Google 日曆" if synced else f"（日曆提示：{sync_msg}）"
         return True, f"✅ 已將 **{emp}** 的調班（{assigned}）移動至 **{new_start_date_str}**，{cal_note}！"
 
-    return False, "此項目為雲端年度工作計畫（唯讀連動），請至《116年年度工作計畫行事》試算表修改日期。"
+    # 4. 外部雲端試算表「新增行事登錄」分頁 (annual_newlog_<row_num>)
+    if ev_id.startswith("annual_newlog_"):
+        row_num_str = ev_id.replace("annual_newlog_", "", 1)
+        if not row_num_str.isdigit():
+            return False, "無法辨識試算表列號。"
+
+        row_num = int(row_num_str)
+        plan_url = str(st.secrets.get("annual_plan_url", DEFAULT_ANNUAL_PLAN_URL)).strip().strip('"').strip("'")
+        client = get_gspread_authorized_client()
+        if not client or not plan_url:
+            return False, "無法連線至雲端試算表，請檢查服務帳號憑證。"
+
+        try:
+            ext_sh = client.open_by_url(plan_url)
+            ws_new = ext_sh.worksheet(NEW_EVENT_LOG_SHEET_NAME)
+            old_val = str(ws_new.acell(f"K{row_num}").value or "").strip()
+            item_title = str(ws_new.acell(f"E{row_num}").value or "").strip()
+
+            if " " in old_val:
+                time_suffix = old_val.split(" ", 1)[1].strip()
+                new_cell_val = f"{new_start_date_str} {time_suffix}" if time_suffix else new_start_date_str
+            else:
+                new_cell_val = new_start_date_str
+
+            ws_new.update_acell(f"K{row_num}", new_cell_val)
+            st.cache_data.clear()
+            return True, f"✅ 已將雲端《新增行事登錄》第 {row_num} 列的「{item_title}」更新為 **{new_cell_val}**！"
+        except Exception as e:
+            return False, f"⚠️ 寫回雲端試算表失敗：{e}"
+
+    return False, "此項目為《年度工作計畫日程表》矩陣排程，請至雲端試算表修改日期。"
 
 # 頁面配置
 st.set_page_config(page_title="內部行政管理系統", layout="wide")
@@ -643,7 +954,7 @@ else:
     st.sidebar.warning(f"⚠️ 年度工作計畫行事：{annual_plan_status}")
 
 if "calendar_id" in st.secrets and HAS_CALENDAR_LIB:
-    st.sidebar.success("📲 Google 日曆雙向同步：已啟用")
+    st.sidebar.success("📲 Google 日曆雙向同步：已啟用 (手機 ⇄ 系統)")
 elif not HAS_CALENDAR_LIB:
     st.sidebar.warning("⚠️ 系統正在載入日曆套件，請稍候重整")
 else:
@@ -686,7 +997,14 @@ def get_daily_roster(query_date_str):
 if menu == "🗓️ 互動月曆視圖":
     st.header("🗓️ 整合工作行事、年度計畫、排休與調班月曆")
 
-    # 顯示上一輪拖曳改期的結果提示
+    # 首次載入頁面時自動從 Google 日曆拉取一次最新異動（手機新增/修改/刪除）
+    if "initial_gcal_pulled" not in st.session_state and "calendar_id" in st.secrets and HAS_CALENDAR_LIB:
+        st.session_state["initial_gcal_pulled"] = True
+        ok_init, msg_init = pull_from_google_calendar()
+        if ok_init and "無新異動" not in msg_init:
+            st.toast(msg_init)
+
+    # 顯示拖曳改期或手動雙向同步的結果提示
     if "cal_drop_feedback" in st.session_state:
         fb_ok, fb_msg = st.session_state.pop("cal_drop_feedback")
         if fb_ok:
@@ -698,15 +1016,26 @@ if menu == "🗓️ 互動月曆視圖":
     df_works = load_data("work_events", WORK_EVENT_COLS)
     df_swaps = load_data("shift_swaps", SWAP_COLS)
 
-    c_m_top1, c_m_top2 = st.columns([4, 1])
+    c_m_top1, c_m_top2, c_m_top3 = st.columns([3.2, 1.1, 1.1])
     with c_m_top1:
         st.info(
-            "💡 **色塊圖例**：📗 綠色【116年度工作計畫 (雲端唯讀)】｜ 💼 藍色【工作行事】｜ 🏖️ 橘色【同仁排休】｜ 🔄 紫色【臨時調班】。\n"
-            "✨ **操作提示**：點擊事件可查看詳細說明；**藍色、橘色、紫色色塊可直接拖曳（手機長按拖曳）至新日期自動改期並同步 Google 日曆！**"
+            "💡 **色塊圖例**：📗 綠色【116年度計畫 / 新增行事登錄】｜ 💼 藍色【工作行事】｜ 🏖️ 橘色【同仁排休】｜ 🔄 紫色【臨時調班】。\n"
+            "✨ **雙向同步 & 拖曳**：藍色、橘色、紫色及《新增行事登錄》色塊可直接拖曳改期；手機 Google 日曆新增/修改/刪除亦可一鍵同步回系統！"
         )
     with c_m_top2:
-        if st.button("🔄 同步雲端最新資料"):
+        if st.button("📲 雙向同步 Google 日曆", use_container_width=True):
+            with st.spinner("正在雙向比對 Google 日曆新增、修改與刪除..."):
+                ok_p, msg_p = pull_from_google_calendar()
+                succ_b, fail_b, _ = batch_sync_all_to_google_calendar()
+            full_msg = f"{msg_p}（系統端已確認同步 {succ_b} 筆至手機日曆）"
+            st.session_state["cal_drop_feedback"] = (ok_p, full_msg)
+            st.rerun()
+    with c_m_top3:
+        if st.button("🔄 重新整理雲端資料", use_container_width=True):
             st.cache_data.clear()
+            if "calendar_id" in st.secrets and HAS_CALENDAR_LIB:
+                ok_p, msg_p = pull_from_google_calendar()
+                st.session_state["cal_drop_feedback"] = (ok_p, msg_p)
             st.rerun()
 
     col_f1, col_f2 = st.columns([2, 3])
@@ -755,7 +1084,7 @@ if menu == "🗓️ 互動月曆視圖":
                 "borderColor": "#FF7A00",
                 "textColor": "#FFFFFF",
                 "extendedProps": {
-                    "類別": "🏖️ 同仁排休（可拖曳改期）",
+                    "類別": "🏖️ 同仁排休（可拖曳改期 / 雙向同步）",
                     "對象": emp,
                     "項目": f"{row.get('leave_type', '休假')}假",
                     "日期區間": f"{s_date_raw} ~ {e_date_raw}" if s_date_raw != e_date_raw else s_date_raw,
@@ -790,7 +1119,7 @@ if menu == "🗓️ 互動月曆視圖":
                 "borderColor": "#8E24AA",
                 "textColor": "#FFFFFF",
                 "extendedProps": {
-                    "類別": "🔄 臨時調班（可拖曳改期）",
+                    "類別": "🔄 臨時調班（可拖曳改期 / 雙向同步）",
                     "對象": emp,
                     "項目": f"變更班別為 {shift_title}",
                     "日期區間": sw_d,
@@ -824,7 +1153,7 @@ if menu == "🗓️ 互動月曆視圖":
                 "borderColor": "#1E88E5",
                 "textColor": "#FFFFFF",
                 "extendedProps": {
-                    "類別": "💼 工作行事（可拖曳改期）",
+                    "類別": "💼 工作行事（可拖曳改期 / 雙向同步）",
                     "對象": pic,
                     "項目": title,
                     "日期區間": f"{s_d} 至 {e_d}" if s_d != e_d else s_d,
@@ -833,7 +1162,7 @@ if menu == "🗓️ 互動月曆視圖":
                 },
             })
 
-    # 4. 雲端「116年年度工作計畫行事」連動事件（鎖定不可拖曳）
+    # 4. 雲端「116年年度工作計畫行事」連動事件
     if show_annual_items and not df_annual_plan.empty:
         df_plan_filtered = df_annual_plan.copy()
         if filter_group == "僅顯示【116年度計畫 - 行政組】":
@@ -853,6 +1182,8 @@ if menu == "🗓️ 互動月曆視圖":
             p_assist = str(row.get("協助人員", "-")).strip()
             p_summary = str(row.get("月曆顯示摘要", "")).strip()
             p_time_raw = str(row.get("活動時間", "")).strip()
+            src_sheet = str(row.get("來源分頁", "")).strip()
+            src_row = str(row.get("來源列號", "")).strip()
 
             s_t, e_t, has_time = parse_time_range(p_time_raw)
             if has_time:
@@ -870,26 +1201,34 @@ if menu == "🗓️ 互動月曆視圖":
                 is_all_day = True
                 time_desc = "全天 / 未指定時段 (年度計畫)"
 
+            is_from_newlog = (src_sheet == NEW_EVENT_LOG_SHEET_NAME and src_row.isdigit())
+            ev_id = f"annual_newlog_{src_row}" if is_from_newlog else f"annual_base_{idx}"
+            drag_label = "（可拖曳改期）" if is_from_newlog else "（年度總表鎖定）"
             bg_color = "#2E7D32" if "行政" in p_group else "#00897B"
             display_label = p_summary if p_summary else f"【{p_group}】{p_title} ({p_pic})"
 
             calendar_events.append({
-                "id": f"annual_{idx}",
+                "id": ev_id,
                 "title": f"📗 {display_label}",
                 "start": ev_start,
                 "end": ev_end,
                 "allDay": is_all_day,
-                "editable": False,
+                "editable": is_from_newlog,
+                "durationEditable": False,
                 "backgroundColor": bg_color,
                 "borderColor": bg_color,
                 "textColor": "#FFFFFF",
                 "extendedProps": {
-                    "類別": f"📗 116年度計畫（{p_group} / {p_cat}）",
+                    "類別": f"📗 116年度計畫（{p_group} / {p_cat}）{drag_label}",
                     "對象": f"主責：{p_pic} ｜ 協助：{p_assist}",
                     "項目": p_title,
                     "日期區間": p_date,
                     "時間明細": time_desc,
-                    "詳細內容/備註": f"來源：116年年度工作計畫行事（請至雲端試算表修改日期）\n組別：{p_group}\n業務類別：{p_cat}\n主責人員：{p_pic}\n協助人員：{p_assist}",
+                    "詳細內容/備註": (
+                        f"來源分頁：{src_sheet or '年度工作計畫日程表'}"
+                        + (f"（第 {src_row} 列，可直接拖曳移動改期）" if is_from_newlog else "（請至雲端試算表修改日期）")
+                        + f"\n組別：{p_group}\n業務類別：{p_cat}\n主責人員：{p_pic}\n協助人員：{p_assist}"
+                    ),
                 },
             })
 
@@ -976,7 +1315,7 @@ if menu == "🗓️ 互動月曆視圖":
         drop_sig = f"{dropped_ev.get('id', '')}_{dropped_ev.get('start', '')}_{dropped_ev.get('end', '')}"
         if dropped_ev and st.session_state.get("last_handled_drop") != drop_sig:
             st.session_state["last_handled_drop"] = drop_sig
-            with st.spinner("正在更新行事曆日期並同步 Google 日曆..."):
+            with st.spinner("正在更新行事曆日期並雙向同步雲端..."):
                 ok, msg = handle_calendar_event_drop(dropped_ev)
             st.session_state["cal_drop_feedback"] = (ok, msg)
             st.rerun()
@@ -1005,7 +1344,7 @@ if menu == "🗓️ 互動月曆視圖":
     ])
     with list_tab0:
         if not df_annual_plan.empty:
-            st.dataframe(df_annual_plan[["活動日期", "活動時間", "組別", "業務類別", "工作項目", "主責人員", "協助人員"]], width="stretch")
+            st.dataframe(df_annual_plan[["活動日期", "活動時間", "組別", "業務類別", "工作項目", "主責人員", "協助人員", "來源分頁"]], width="stretch")
         else:
             st.info("尚未讀取到雲端年度工作計畫資料，請確認服務帳號已具備該試算表檢視權限。")
     with list_tab1:
@@ -1493,22 +1832,30 @@ elif menu == "📅 班表、排休與調班":
 
 # ==================== 模組 4: 工作行事登記 ====================
 elif menu == "📌 工作行事登記":
-    st.header("📌 工作行事管理 (新增/修改/刪除 均即時全自動連動 Google 日曆)")
+    st.header("📌 工作行事管理 (雙向同步 Google 日曆：手機新增/修改/刪除全連動)")
     today_tw = get_tw_today()
 
-    with st.expander("🔄 批次將現存所有「行事+排休+調班」同步至 Google 日曆 (點此展開)"):
-        st.write("點擊下方按鈕可一次性將系統內的所有工作行程、同仁排休與臨時調班全面同步至 Google 日曆並開啟手機提醒：")
-        col_b1, col_b2 = st.columns([1, 2])
+    with st.expander("🔄 Google 日曆雙向同步工具箱 (點此展開)"):
+        st.write("可手動執行「反向拉取手機日曆異動」或「全面推送系統資料至手機日曆」：")
+        col_b1, col_b2, col_b3 = st.columns([1.2, 1.2, 2])
         with col_b1:
-            if st.button("🚀 立即全面批次同步至 Google 日曆"):
+            if st.button("📲 從 Google 日曆拉取手機異動"):
+                with st.spinner("正在檢查手機 Google 日曆的新增、修改與刪除..."):
+                    ok_p, msg_p = pull_from_google_calendar()
+                if ok_p:
+                    st.success(msg_p)
+                else:
+                    st.error(msg_p)
+        with col_b2:
+            if st.button("🚀 全面推送至 Google 日曆"):
                 with st.spinner("正在逐筆寫入 Google 日曆中，請稍候..."):
                     succ, fail, b_msg = batch_sync_all_to_google_calendar()
                 if succ > 0:
-                    st.success(f"🎉 全面同步成功！共完成 {succ} 筆行程/排休/調班至 Google 日曆 (失敗 {fail} 筆)。")
+                    st.success(f"🎉 全面推送成功！共完成 {succ} 筆行程/排休/調班至 Google 日曆 (失敗 {fail} 筆)。")
                 else:
                     st.warning(f"提示：{b_msg} (成功 {succ} 筆, 失敗 {fail} 筆)")
-        with col_b2:
-            st.caption("註：系統會將所有項目自動設定在台灣時間 (UTC+8)，並預設活動前 15 分鐘與 12 小時發出手機提醒。")
+        with col_b3:
+            st.caption("註：在手機 Google 日曆新增行程時，若標題加上 `[伊臻]` 等人名標籤，匯入系統時會自動指定該同仁為負責人。")
 
     tab_act_add, tab_act_manage, tab_act_annual = st.tabs([
         "➕ 新增工作行事",
@@ -1696,7 +2043,7 @@ elif menu == "📌 工作行事登記":
 
     with tab_act_annual:
         st.subheader("📗 116年年度工作計畫行事（雲端 Excel 即時連動）")
-        st.caption("資料自動同步自《116年年度工作計畫行事》試算表，在『活動時間』欄填寫時段（如 09:00-11:00）後，月曆與 Google 日曆皆會精準套用。")
+        st.caption("資料自動同步自《116年年度工作計畫行事》試算表，來自『新增行事登錄』分頁的項目可直接在互動月曆拖曳改期。")
 
         col_a1, col_a2, col_a3 = st.columns([1, 1, 2])
         with col_a1:
@@ -1716,7 +2063,7 @@ elif menu == "📌 工作行事登記":
             if ann_grp != "全部組別":
                 df_ann_view = df_ann_view[df_ann_view["組別"].str.contains(ann_grp.replace("組", ""), na=False)]
 
-            st.dataframe(df_ann_view[["活動日期", "活動時間", "組別", "業務類別", "工作項目", "主責人員", "協助人員"]], width="stretch")
+            st.dataframe(df_ann_view[["活動日期", "活動時間", "組別", "業務類別", "工作項目", "主責人員", "協助人員", "來源分頁"]], width="stretch")
 
             st.divider()
             st.markdown("#### 📲 將篩選出的年度計畫推送至 Google 日曆")
@@ -1746,7 +2093,7 @@ elif menu == "📌 工作行事登記":
                                 fail_c += 1
                     st.success(f"✅ 同步完成！成功寫入 {ok_c} 筆至 Google 日曆（失敗 {fail_c} 筆）。")
         else:
-            st.warning("⚠️ 無法讀取《116年年度工作計畫行事》試算表，請確認已將服務帳號信箱加入該試算表的「檢視者」共用權限。")
+            st.warning("⚠️ 無法讀取《116年年度工作計畫行事》試算表，請確認已將服務帳號信箱加入該試算表的共用權限。")
 
 # ==================== 模組 5: 3C產品借用申請 ====================
 elif menu == "📱 3C產品借用申請":
